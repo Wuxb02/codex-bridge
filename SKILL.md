@@ -2,8 +2,9 @@
 name: codex-bridge
 description: >-
   Delegates tasks to a local Codex CLI session bound 1:1 to the current
-  Antigravity conversation and working directory. Uses `codex queue` + macOS
-  native kqueue for active sessions, or `codex exec -C <cwd>` for new/idle
+  Antigravity conversation and working directory. Uses `codex queue` + a
+  rollout watcher (macOS native kqueue, polling on Windows/Linux) for active
+  sessions, or `codex exec -C <cwd>` for new/idle
   sessions, with user confirmation before rotating sessions on semantic shifts,
   staleness, or large rollout size. Use when the user asks to command, delegate
   to, or communicate with Codex.

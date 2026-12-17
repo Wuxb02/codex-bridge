@@ -12,7 +12,8 @@ Codex Bridge:
   `--force-reuse` is passed), exits with code 3 (`status: confirm_new_session`)
   so the agent asks the user whether to start a new Codex session or keep reusing.
 - Transport:
-  - `[ACTIVE]` session (has writer lock): `codex queue` + macOS kqueue.
+  - `[ACTIVE]` session (has writer lock): `codex queue` + rollout watcher
+    (macOS kqueue / 其他平台轮询).
   - `[idle]` or newly created session: `codex exec` / `codex exec resume`.
 """
 
@@ -22,6 +23,7 @@ import json
 import os
 import re
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,7 +45,16 @@ def get_codex_home() -> Path:
 
 
 def normalize_dir(path: str) -> str:
-    return os.path.realpath(os.path.expanduser(path))
+    # normcase 统一 Windows 路径大小写与分隔符，避免同一目录生成多个绑定键
+    return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+
+
+def resolve_codex_bin() -> str:
+    """定位 codex 可执行文件：Windows 下 npm 安装的 codex 为 codex.cmd。"""
+    codex_bin = shutil.which("codex")
+    if not codex_bin:
+        raise FileNotFoundError("未找到 codex 命令，请先安装 Codex CLI")
+    return codex_bin
 
 
 def make_binding_key(project_dir: str, session_key: Optional[str]) -> str:
@@ -289,7 +300,11 @@ def delete_session(thread_id: str) -> int:
         print(f"[codex_bridge] Invalid session UUID: {thread_id}", file=sys.stderr)
         return 1
     proc = subprocess.run(
-        ["codex", "delete", "--force", thread_id], capture_output=True, text=True
+        [resolve_codex_bin(), "delete", "--force", thread_id],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if proc.returncode != 0:
         print(f"[codex_bridge] codex delete failed (rc={proc.returncode}):", file=sys.stderr)
@@ -351,39 +366,30 @@ def compose_message_with_handoff(message: str, handoff_text: str) -> str:
     return f"[Handoff Context from Previous Codex Session]\n{handoff_text}\n\n[Current Task]\n{message}"
 
 
-def watch_rollout(rollout_path: Path, start_offset: int, timeout: float) -> dict:
-    fd = os.open(str(rollout_path), os.O_RDONLY)
-    kq = select.kqueue()
-    fflags = (
-        select.KQ_NOTE_WRITE
-        | select.KQ_NOTE_EXTEND
-        | select.KQ_NOTE_ATTRIB
-        | select.KQ_NOTE_RENAME
-    )
-    kev = select.kevent(
-        fd,
-        filter=select.KQ_FILTER_VNODE,
-        flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE | select.KQ_EV_CLEAR,
-        fflags=fflags,
-    )
+class RolloutReader:
+    """增量读取 rollout JSONL，解析 Codex 响应事件。"""
 
-    offset = start_offset
-    partial = b""
-    assistant_messages = []
-    deadline = time.monotonic() + timeout
+    def __init__(self, rollout_path: Path, start_offset: int):
+        self.rollout_path = rollout_path
+        self.offset = start_offset
+        self.partial = b""
+        self.assistant_messages: list[str] = []
 
-    def read_new_events():
-        nonlocal offset, partial
-        with open(rollout_path, "rb") as f:
-            f.seek(offset)
+    @property
+    def last_message(self) -> str:
+        return self.assistant_messages[-1] if self.assistant_messages else ""
+
+    def poll(self) -> Optional[dict]:
+        with open(self.rollout_path, "rb") as f:
+            f.seek(self.offset)
             chunk = f.read()
-            if not chunk:
-                return None
-            offset += len(chunk)
+        if not chunk:
+            return None
+        self.offset += len(chunk)
 
-        data = partial + chunk
+        data = self.partial + chunk
         lines = data.split(b"\n")
-        partial = lines.pop()
+        self.partial = lines.pop()
 
         for raw in lines:
             raw = raw.strip()
@@ -402,14 +408,12 @@ def watch_rollout(rollout_path: Path, start_offset: int, timeout: float) -> dict
             if ev_type == "response_item" and payload.get("role") == "assistant":
                 text = extract_assistant_text(payload)
                 if text:
-                    assistant_messages.append(text)
+                    self.assistant_messages.append(text)
 
             elif ev_type == "event_msg":
                 ptype = payload.get("type")
                 if ptype == "task_complete":
-                    final_msg = payload.get("last_agent_message") or (
-                        assistant_messages[-1] if assistant_messages else ""
-                    )
+                    final_msg = payload.get("last_agent_message") or self.last_message
                     return {
                         "status": "completed",
                         "turn_id": payload.get("turn_id"),
@@ -420,31 +424,64 @@ def watch_rollout(rollout_path: Path, start_offset: int, timeout: float) -> dict
                     return {
                         "status": ptype,
                         "payload": payload,
-                        "message": assistant_messages[-1] if assistant_messages else "",
+                        "message": self.last_message,
                     }
         return None
 
+
+def _watch_rollout_kqueue(reader: RolloutReader, timeout: float) -> dict:
+    fd = os.open(str(reader.rollout_path), os.O_RDONLY)
+    kq = select.kqueue()
+    fflags = (
+        select.KQ_NOTE_WRITE
+        | select.KQ_NOTE_EXTEND
+        | select.KQ_NOTE_ATTRIB
+        | select.KQ_NOTE_RENAME
+    )
+    kev = select.kevent(
+        fd,
+        filter=select.KQ_FILTER_VNODE,
+        flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE | select.KQ_EV_CLEAR,
+        fflags=fflags,
+    )
+
+    deadline = time.monotonic() + timeout
     try:
         kq.control([kev], 0, 0)
-        result = read_new_events()
-        if result is not None:
-            return result
-
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return {
-                    "status": "timeout",
-                    "message": assistant_messages[-1] if assistant_messages else "",
-                }
-
-            kq.control(None, 1, min(remaining, 5.0))
-            result = read_new_events()
+            result = reader.poll()
             if result is not None:
                 return result
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"status": "timeout", "message": reader.last_message}
+
+            kq.control(None, 1, min(remaining, 5.0))
     finally:
         kq.close()
         os.close(fd)
+
+
+def _watch_rollout_poll(reader: RolloutReader, timeout: float, interval: float = 0.3) -> dict:
+    deadline = time.monotonic() + timeout
+    while True:
+        result = reader.poll()
+        if result is not None:
+            return result
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"status": "timeout", "message": reader.last_message}
+
+        time.sleep(min(interval, remaining))
+
+
+def watch_rollout(rollout_path: Path, start_offset: int, timeout: float) -> dict:
+    reader = RolloutReader(rollout_path, start_offset)
+    if hasattr(select, "kqueue"):
+        return _watch_rollout_kqueue(reader, timeout)
+    return _watch_rollout_poll(reader, timeout)
 
 
 def run_codex_exec(
@@ -458,13 +495,14 @@ def run_codex_exec(
 ) -> tuple[int, dict]:
     norm_dir = normalize_dir(project_dir)
     t0 = time.monotonic()
+    codex_bin = resolve_codex_bin()
 
     with tempfile.NamedTemporaryFile(prefix="codex_last_msg_", suffix=".txt", delete=False) as tf:
         last_msg_path = Path(tf.name)
 
     if fork_source_id:
         cmd = [
-            "codex",
+            codex_bin,
             "exec",
             "fork",
             "--skip-git-repo-check",
@@ -478,7 +516,7 @@ def run_codex_exec(
         mode_name = "exec_fork"
     elif resume_thread_id:
         cmd = [
-            "codex",
+            codex_bin,
             "exec",
             "resume",
             resume_thread_id,
@@ -491,7 +529,7 @@ def run_codex_exec(
         mode_name = "exec_resume"
     else:
         cmd = [
-            "codex",
+            codex_bin,
             "exec",
             "-C",
             norm_dir,
@@ -513,6 +551,8 @@ def run_codex_exec(
             cwd=norm_dir,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -604,6 +644,11 @@ def print_result(result: dict, as_json: bool) -> None:
 
 
 def main() -> int:
+    # Windows 管道/重定向输出默认使用本地编码，统一为 UTF-8 避免中文输出异常
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
     parser = argparse.ArgumentParser(
         description="Delegate tasks to a Codex session with 1:1 Antigravity conversation isolation."
     )
@@ -791,11 +836,17 @@ def main() -> int:
             )
             return 1
         start_offset = rollout_path.stat().st_size
-        cmd = ["codex", "queue", "--thread", thread_id, "--message", message]
+        cmd = [resolve_codex_bin(), "queue", "--thread", thread_id, "--message", message]
         if args.resume:
             cmd.append("--resume")
 
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         if proc.returncode != 0:
             print(f"[codex_bridge] codex queue failed (rc={proc.returncode}):", file=sys.stderr)
             if proc.stdout:
