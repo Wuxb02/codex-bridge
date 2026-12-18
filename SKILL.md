@@ -14,7 +14,7 @@ description: >-
 
 Delegate prompts to a local Codex session whose working directory matches the
 current Antigravity workspace, with **1:1 isolation per Antigravity
-conversation**, and receive results asynchronously with zero polling.
+conversation**, and receive verified results asynchronously.
 
 ## Session Isolation & Rotation Rules
 
@@ -93,7 +93,7 @@ Useful flags:
 - `--delete <UUID>`: permanently delete a single Codex session via `codex delete --force` and clean up `bindings.json`. **Only use when the user explicitly specifies that exact session to delete.**
 - `--bind <UUID>` / `--unbind`: manually bind or unbind `(--project, --session-key)`.
 
-### 2. Wait Reactively (No Polling)
+### 2. Wait for the Matched Turn
 
 - If the command exits immediately with code `3` (`status: confirm_new_session`),
   do **not** retry automatically—ask the user whether to open a new Codex
@@ -101,6 +101,10 @@ Useful flags:
 - Otherwise, once `run_command` backgrounds the task, briefly inform the user
   and **stop calling tools**. Antigravity will automatically wake you when
   `codex_bridge.py` finishes and prints `=== CODEX RESULT ===`.
+
+- If queued work returns `status: timeout`, say that it was queued but its
+  completion could not be verified. It may still run. Do **not** resubmit
+  automatically or present any other turn's message as its result.
 
 ### 3. Present the Result
 

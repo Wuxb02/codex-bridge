@@ -6,7 +6,7 @@
 
 - **1:1 会话隔离**：按 `(--project, --session-key)` 绑定 Codex `thread_id`，不同对话互不串话；同一对话自动复用同一 Codex 会话。
 - **自动传输选择**：活跃会话走 `codex queue` + rollout 文件监听（macOS 使用原生 kqueue，Windows / Linux 自动使用轮询）；空闲/新会话走 `codex exec` / `codex exec resume`。
-- **零轮询异步等待**：基于 kqueue 事件监听 Codex rollout JSONL，任务完成后直接输出结果。
+- **按任务匹配结果**：排队时为每次委派加上唯一请求标记，只返回匹配该输入和 turn ID 的完成事件。macOS 用 kqueue 监听，其他平台用轮询。无法确认时返回 `timeout`，不把旧任务结果当成新结果；任务可能仍会执行，请先查看会话再考虑重试。
 - **会话健康检查**：复用绑定会话前检查闲置时长（默认 24h）与 rollout 大小（默认 5MB），超限时返回确认提示，由用户决定新建或继续复用。
 - **上下文交接（Handoff）**：新开会话时可附带上一会话的关键结论摘要，保持任务连续性。
 - **会话管理**：支持列举当前/已委托/全部 Codex 会话、手动绑定/解绑、Fork 会话、删除指定会话。

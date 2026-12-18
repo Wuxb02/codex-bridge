@@ -31,6 +31,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 UUID_RE = re.compile(
     r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
@@ -349,16 +350,6 @@ def check_session_health(
     return bool(reasons), reasons, metrics
 
 
-def extract_assistant_text(payload: dict) -> str:
-    parts = []
-    for item in payload.get("content", []) or []:
-        if isinstance(item, dict) and item.get("type") in ("output_text", "text"):
-            text = item.get("text")
-            if text:
-                parts.append(text)
-    return "\n".join(parts)
-
-
 def compose_message_with_handoff(message: str, handoff_text: str) -> str:
     handoff_text = (handoff_text or "").strip()
     if not handoff_text:
@@ -369,15 +360,14 @@ def compose_message_with_handoff(message: str, handoff_text: str) -> str:
 class RolloutReader:
     """增量读取 rollout JSONL，解析 Codex 响应事件。"""
 
-    def __init__(self, rollout_path: Path, start_offset: int):
+    def __init__(self, rollout_path: Path, start_offset: int, queued_message: str):
         self.rollout_path = rollout_path
         self.offset = start_offset
         self.partial = b""
-        self.assistant_messages: list[str] = []
-
-    @property
-    def last_message(self) -> str:
-        return self.assistant_messages[-1] if self.assistant_messages else ""
+        self.queued_message = queued_message
+        self.current_turn_id: Optional[str] = None
+        self.seen_user_message = False
+        self.matched_turn = False
 
     def poll(self) -> Optional[dict]:
         with open(self.rollout_path, "rb") as f:
@@ -387,45 +377,52 @@ class RolloutReader:
             return None
         self.offset += len(chunk)
 
-        data = self.partial + chunk
-        lines = data.split(b"\n")
+        lines = (self.partial + chunk).split(b"\n")
         self.partial = lines.pop()
 
         for raw in lines:
-            raw = raw.strip()
-            if not raw:
-                continue
             try:
-                obj = json.loads(raw.decode("utf-8"))
-            except json.JSONDecodeError:
+                obj = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 continue
-
-            ev_type = obj.get("type")
-            payload = obj.get("payload") or {}
+            if not isinstance(obj, dict) or obj.get("type") != "event_msg":
+                continue
+            payload = obj.get("payload")
             if not isinstance(payload, dict):
                 continue
 
-            if ev_type == "response_item" and payload.get("role") == "assistant":
-                text = extract_assistant_text(payload)
-                if text:
-                    self.assistant_messages.append(text)
-
-            elif ev_type == "event_msg":
-                ptype = payload.get("type")
-                if ptype == "task_complete":
-                    final_msg = payload.get("last_agent_message") or self.last_message
+            kind = payload.get("type")
+            turn_id = payload.get("turn_id")
+            if kind in ("task_started", "turn_started"):
+                self.current_turn_id = turn_id if isinstance(turn_id, str) and turn_id else None
+                self.seen_user_message = False
+                self.matched_turn = False
+            elif kind == "user_message" and self.current_turn_id:
+                # Only a fresh turn with exactly our submitted input can be matched.
+                # A second user input may have steered the turn; don't attribute the
+                # resulting answer to this dispatch alone.
+                if turn_id is None or turn_id == self.current_turn_id:
+                    self.matched_turn = (
+                        not self.seen_user_message and payload.get("message") == self.queued_message
+                    )
+                    self.seen_user_message = True
+            elif kind in ("task_complete", "turn_complete", "turn_aborted", "task_failed", "error"):
+                if not self.current_turn_id or turn_id != self.current_turn_id:
+                    continue
+                matched = self.matched_turn
+                self.current_turn_id = None
+                self.matched_turn = False
+                if not matched:
+                    continue
+                if kind in ("task_complete", "turn_complete"):
+                    message = payload.get("last_agent_message")
                     return {
                         "status": "completed",
-                        "turn_id": payload.get("turn_id"),
+                        "turn_id": turn_id,
                         "duration_ms": payload.get("duration_ms"),
-                        "message": final_msg,
+                        "message": message if isinstance(message, str) else "",
                     }
-                elif ptype in ("turn_aborted", "task_failed", "error"):
-                    return {
-                        "status": ptype,
-                        "payload": payload,
-                        "message": self.last_message,
-                    }
+                return {"status": kind, "turn_id": turn_id, "payload": payload, "message": ""}
         return None
 
 
@@ -455,7 +452,7 @@ def _watch_rollout_kqueue(reader: RolloutReader, timeout: float) -> dict:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return {"status": "timeout", "message": reader.last_message}
+                return {"status": "timeout", "message": QUEUE_TIMEOUT_MESSAGE}
 
             kq.control(None, 1, min(remaining, 5.0))
     finally:
@@ -472,13 +469,21 @@ def _watch_rollout_poll(reader: RolloutReader, timeout: float, interval: float =
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return {"status": "timeout", "message": reader.last_message}
+            return {"status": "timeout", "message": QUEUE_TIMEOUT_MESSAGE}
 
         time.sleep(min(interval, remaining))
 
 
-def watch_rollout(rollout_path: Path, start_offset: int, timeout: float) -> dict:
-    reader = RolloutReader(rollout_path, start_offset)
+QUEUE_TIMEOUT_MESSAGE = (
+    "The task was queued, but its completion could not be verified. "
+    "Check the Codex session before retrying; the task may still run."
+)
+
+
+def watch_rollout(
+    rollout_path: Path, start_offset: int, timeout: float, queued_message: str
+) -> dict:
+    reader = RolloutReader(rollout_path, start_offset, queued_message)
     if hasattr(select, "kqueue"):
         return _watch_rollout_kqueue(reader, timeout)
     return _watch_rollout_poll(reader, timeout)
@@ -836,7 +841,11 @@ def main() -> int:
             )
             return 1
         start_offset = rollout_path.stat().st_size
-        cmd = [resolve_codex_bin(), "queue", "--thread", thread_id, "--message", message]
+        # The CLI acknowledges a queue entry, not a rollout turn ID. Tag this
+        # exact submission so identical prompts and concurrent dispatches cannot
+        # be mistaken for it. Verify the tag only in a user_message event.
+        queued_message = f"{message}\n\n[Codex Bridge request ID: {uuid4()}]"
+        cmd = [resolve_codex_bin(), "queue", "--thread", thread_id, "--message", queued_message]
         if args.resume:
             cmd.append("--resume")
 
@@ -857,11 +866,11 @@ def main() -> int:
 
         if not args.as_json:
             print(
-                f"[codex_bridge] Queued message to thread {thread_id}; watching {rollout_path} via kqueue...",
+                f"[codex_bridge] Queued message to thread {thread_id}; waiting for the matching turn...",
                 flush=True,
             )
 
-        result = watch_rollout(rollout_path, start_offset, args.timeout)
+        result = watch_rollout(rollout_path, start_offset, args.timeout, queued_message)
         result["mode"] = "queue_kqueue"
         result["thread_id"] = thread_id
         result["cwd"] = project_dir
