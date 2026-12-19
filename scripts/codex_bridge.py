@@ -415,6 +415,17 @@ class RolloutReader:
                 if not matched:
                     continue
                 if kind in ("task_complete", "turn_complete"):
+                    # A terminal event can describe a failed turn, not just success.
+                    error = payload.get("error")
+                    if error is not None:
+                        detail = error.get("message") if isinstance(error, dict) else None
+                        return {
+                            "status": "task_failed",
+                            "turn_id": turn_id,
+                            "duration_ms": payload.get("duration_ms"),
+                            "message": (detail if isinstance(detail, str) and detail.strip()
+                                        else "Codex reported a terminal error for the queued turn."),
+                        }
                     message = payload.get("last_agent_message")
                     return {
                         "status": "completed",
